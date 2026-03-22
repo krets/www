@@ -5,6 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>ALPR - Robust Vision</title>
     <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+    <script>
+        // Pre-define callback to prevent ReferenceErrors from script loaders
+        function onOpenCvReady() {
+            window.openCvReady = true;
+            const cvStatus = document.getElementById('cvStatus');
+            if (cvStatus) cvStatus.innerText = "CV: OK";
+            if (typeof checkReadyState === 'function') checkReadyState();
+        }
+    </script>
     <script async src="https://docs.opencv.org/4.8.0/opencv.js" onload="onOpenCvReady();"></script>
     <style>
         body { font-family: -apple-system, sans-serif; margin: 0; padding: 15px; background: #121212; color: #fff; }
@@ -30,11 +39,24 @@
 
         .sys-status { font-size: 11px; color: #aaa; display: flex; justify-content: space-between; padding: 0 5px; }
         .sys-status span.ready { color: #32d74b; }
+        .sys-status span.waiting { color: #ff9900; }
+        .sys-status span.error { color: #ff3b30; }
+
         .status-msg { text-align: center; font-size: 14px; min-height: 1.2em; }
         .processing { color: #0a84ff; animation: pulse-blue 1s infinite; font-weight: bold; }
         .result-success { color: #32d74b; }
         .result-error { color: #ff3b30; font-weight: bold; }
         .result-failed { color: #ff9900; font-weight: bold; }
+
+        /* Auto-Capture Mode */
+        .auto-capture-active { background: #5856d6 !important; color: white !important; }
+        .stealth-mode { position: fixed; top: -10000px; left: -10000px; pointer-events: none; }
+        
+        .new-entry-highlight { animation: pulse-new-item 1.5s ease-out; }
+        @keyframes pulse-new-item { 
+            0% { background: #5856d6; transform: scale(1.02); } 
+            100% { background: transparent; transform: scale(1); } 
+        }
 
         /* Output */
         .output { background: #1e1e1e; padding: 12px; border-radius: 8px; font-size: 14px; }
@@ -49,7 +71,10 @@
         /* History */
         .history-container { background: #1e1e1e; border-radius: 8px; overflow: hidden; }
         .history-header { padding: 8px 12px; background: #333; font-weight: bold; font-size: 12px; display: flex; justify-content: space-between; align-items: center; }
-        .history-list { max-height: 400px; overflow-y: auto; padding: 0; margin: 0; list-style: none; }
+        .history-actions { display: flex; gap: 4px; }
+        .btn-mini { width: auto; padding: 2px 6px; font-size: 9px; background: #444; color: white; cursor: pointer; border-radius: 4px; border: none; }
+        .btn-mini:active { background: #666; }
+        .history-list { max-height: 500px; overflow-y: auto; padding: 0; margin: 0; list-style: none; }
         .history-item { padding: 10px 12px; border-bottom: 1px solid #222; position: relative; overflow: hidden; display: flex; flex-direction: column; transition: background 0.2s; cursor: pointer; }
         .history-item:active { background: #2a2a2a; }
         .history-item.failed .plate-number { color: #ff9900; }
@@ -95,8 +120,9 @@
             
             <div class="btn-group">
                 <button id="armBtn" disabled style="flex: 1;">Initializing...</button>
-                <div id="scanGroup" class="btn-group hidden" style="flex: 1.5;">
+                <div id="scanGroup" class="btn-group hidden" style="flex: 2.2;">
                     <button id="captureBtn" class="ready">Start</button>
+                    <button id="autoCaptureBtn" class="ready" style="font-size: 10px;">Auto-Capture Off</button>
                 </div>
             </div>
             <div id="status" class="status-msg">Initializing...</div>
@@ -104,10 +130,10 @@
 
         <div class="output hidden" id="resultDiv">
             <div id="textResult"></div>
-            <strong>Straightened Plate Preview:</strong><br>
+            <strong>Warped Plate:</strong><br>
             <canvas id="warpedCanvas"></canvas>
             <div class="action-group" id="ocrActions">
-                <button id="retryBtn" class="ready btn-retry">Retry Scan</button>
+                <button id="retryBtn" class="ready btn-retry">Retry</button>
                 <button id="approveBtn" class="ready btn-approve">Process OCR</button>
             </div>
         </div>
@@ -115,7 +141,12 @@
         <div class="history-container">
             <div class="history-header">
                 <span id="historyTitle">History</span>
-                <button id="clearHistory" style="width: auto; padding: 2px 6px; font-size: 9px; background: #444;">Clear All</button>
+                <div class="history-actions">
+                    <button id="exportBtn" class="btn-mini">Export</button>
+                    <button id="importBtn" class="btn-mini">Import</button>
+                    <button id="clearHistory" class="btn-mini">Clear All</button>
+                    <input type="file" id="importFile" class="hidden" accept=".json">
+                </div>
             </div>
             <ul class="history-list" id="historyList"></ul>
         </div>
@@ -130,11 +161,10 @@
                 const response = await fetch('plate_patterns.json');
                 REGIONS = await response.json();
                 patternsLoaded = true;
-                document.getElementById('cvStatus').innerText = "CV: OK";
                 checkReadyState();
             } catch (e) {
-                console.error("Failed to load plate patterns:", e);
-                statusEl.innerText = "Error: Patterns missing.";
+                console.error("Failed to load patterns:", e);
+                document.getElementById('status').innerText = "Error: Patterns missing.";
             }
         }
         loadPatterns();
@@ -175,84 +205,43 @@
 
         function matchPlatePattern(cleanText) {
             if (!patternsLoaded) return null;
-
-            const OCR_REPLACEMENTS = {
-                '5': 'S', 'S': '5', '0': 'O', 'O': '0', '1': 'I', 'I': '1', 
-                '8': 'B', 'B': '8', '2': 'Z', 'Z': '2', '6': 'G', 'G': '6'
-            };
+            const OCR_REPLACEMENTS = { '5': 'S', 'S': '5', '0': 'O', 'O': '0', '1': 'I', 'I': '1', '8': 'B', 'B': '8', '2': 'Z', 'Z': '2', '6': 'G', 'G': '6' };
 
             function tryMatch(text) {
-                // Try Exact Patterns First (Preference for multi-letter codes)
-                const plMatch = text.match(/^([A-Z]{2,3})([A-Z0-9]{4,5})$/);
-                if (plMatch && REGIONS.PL[plMatch[1]]) {
-                    return { country: 'PL', plate: `${plMatch[1]} ${plMatch[2]}`, region: REGIONS.PL[plMatch[1]], year: 'Modern' };
-                }
+                const plMatch = text.match(/^([A-Z]{2,3})([A-Z0-9]{4,5})$/) || text.match(/^([A-Z]{2,3})[A-Z0-9]([A-Z0-9]{4,5})$/);
+                if (plMatch && REGIONS.PL[plMatch[1]]) return { country: 'PL', plate: `${plMatch[1]} ${plMatch[2] || plMatch[3]}`, region: REGIONS.PL[plMatch[1]], year: 'Modern' };
 
-                const deMatchNormal = text.match(/^([A-Z]{1,3})([A-Z]{1,2})(\d{1,4})$/);
-                if (deMatchNormal) {
-                    let city = deMatchNormal[1];
-                    let region = REGIONS.DE[city];
+                const deMatch = text.match(/^([A-Z]{1,3})([A-Z]{1,2})(\d{1,4})$/) || text.match(/^([A-Z]{1,3})[A-Z0-9]([A-Z]{1,2})(\d{1,4})$/);
+                if (deMatch) {
+                    let city = deMatch[1]; let region = REGIONS.DE[city];
                     if (!region && city.startsWith('H')) {
-                        const altCity = 'W' + city.slice(1);
-                        if (REGIONS.DE[altCity]) { city = altCity; region = REGIONS.DE[city]; }
+                        const alt = 'W' + city.slice(1);
+                        if (REGIONS.DE[alt]) { city = alt; region = REGIONS.DE[alt]; }
                     }
-                    if (region) return { country: 'DE', plate: `${city} ${deMatchNormal[2]} ${deMatchNormal[3]}`, region: region, year: 'Modern' };
+                    if (region) return { country: 'DE', plate: `${city} ${deMatch[2]} ${deMatch[3]}`, region: region, year: 'Modern' };
                 }
 
                 const ukMatch = text.match(/^([A-Z]{2})([0-9]{2})([A-Z]{3})$/);
                 if (ukMatch) {
-                    const ukData = getUKRegionData(ukMatch[1]);
-                    if (ukData.region !== "Unknown") {
-                        const age = parseInt(ukMatch[2]);
-                        const period = age >= 51 ? `Late 20${age-50}` : `Early 20${age}`;
-                        return { country: 'UK', plate: ukMatch[0], region: `${ukData.region}, ${ukData.office}`, year: period };
-                    }
+                    const d = getUKRegionData(ukMatch[1]);
+                    if (d.region !== "Unknown") return { country: 'UK', plate: ukMatch[0], region: `${d.region}, ${d.office}`, year: parseInt(ukMatch[2]) >= 51 ? `Late 20${parseInt(ukMatch[2])-50}` : `Early 20${ukMatch[2]}` };
                 }
 
                 const chMatch = text.match(/^([A-Z]{2})(\d{1,6})$/);
-                if (chMatch && REGIONS.CH[chMatch[1]]) {
-                    return { country: 'CH', plate: `${chMatch[1]} ${chMatch[2]}`, region: REGIONS.CH[chMatch[1]], year: 'Modern' };
-                }
+                if (chMatch && REGIONS.CH[chMatch[1]]) return { country: 'CH', plate: `${chMatch[1]} ${chMatch[2]}`, region: REGIONS.CH[chMatch[1]], year: 'Modern' };
 
-                const aMatchNormal = text.match(/^([A-Z]{1,2})(\d{3,6}[A-Z]{0,2})$/);
-                if (aMatchNormal && REGIONS.A[aMatchNormal[1]]) {
-                    return { country: 'A', plate: `${aMatchNormal[1]} ${aMatchNormal[2]}`, region: REGIONS.A[aMatchNormal[1]], year: 'Modern' };
-                }
-
-                // Try "Seal/Sticker" Patterns
-                const plMatchSeal = text.match(/^([A-Z]{2,3})[A-Z0-9]([A-Z0-9]{4,5})$/);
-                if (plMatchSeal && REGIONS.PL[plMatchSeal[1]]) {
-                    return { country: 'PL', plate: `${plMatchSeal[1]} ${plMatchSeal[2]}`, region: REGIONS.PL[plMatchSeal[1]], year: 'Modern' };
-                }
-
-                const deMatchWithSeal = text.match(/^([A-Z]{1,3})[A-Z0-9]([A-Z]{1,2})(\d{1,4})$/);
-                if (deMatchWithSeal) {
-                    let city = deMatchWithSeal[1];
-                    let region = REGIONS.DE[city];
-                    if (!region && city.startsWith('H')) {
-                        const altCity = 'W' + city.slice(1);
-                        if (REGIONS.DE[altCity]) { city = altCity; region = REGIONS.DE[city]; }
-                    }
-                    if (region) return { country: 'DE', plate: `${city} ${deMatchWithSeal[2]} ${deMatchWithSeal[3]}`, region: region, year: 'Modern' };
-                }
-
-                const aMatchWithSeal = text.match(/^([A-Z]{1,2})[A-Z0-9](\d{3,6}[A-Z]{0,2})$/);
-                if (aMatchWithSeal && REGIONS.A[aMatchWithSeal[1]]) {
-                    return { country: 'A', plate: `${aMatchWithSeal[1]} ${aMatchWithSeal[2]}`, region: REGIONS.A[aMatchWithSeal[1]], year: 'Modern' };
-                }
+                const aMatch = text.match(/^([A-Z]{1,2})(\d{3,6}[A-Z]{0,2})$/) || text.match(/^([A-Z]{1,2})[A-Z0-9](\d{3,6}[A-Z]{0,2})$/);
+                if (aMatch && REGIONS.A[aMatch[1]]) return { country: 'A', plate: `${aMatch[1]} ${aMatch[2]}`, region: REGIONS.A[aMatch[1]], year: 'Modern' };
 
                 return null;
             }
 
-            let result = tryMatch(cleanText);
-            if (result) return result;
-
+            let res = tryMatch(cleanText);
+            if (res) return res;
             for (let i = 0; i < cleanText.length; i++) {
-                const char = cleanText[i];
-                if (OCR_REPLACEMENTS[char]) {
-                    const fuzzyText = cleanText.substring(0, i) + OCR_REPLACEMENTS[char] + cleanText.substring(i + 1);
-                    result = tryMatch(fuzzyText);
-                    if (result) return result;
+                if (OCR_REPLACEMENTS[cleanText[i]]) {
+                    res = tryMatch(cleanText.substring(0, i) + OCR_REPLACEMENTS[cleanText[i]] + cleanText.substring(i + 1));
+                    if (res) return res;
                 }
             }
             return null;
@@ -269,48 +258,34 @@
         const armBtn = document.getElementById('armBtn');
         const scanGroup = document.getElementById('scanGroup');
         const captureBtn = document.getElementById('captureBtn');
-        const retryBtn = document.getElementById('retryBtn');
-        const approveBtn = document.getElementById('approveBtn');
+        const autoCaptureBtn = document.getElementById('autoCaptureBtn');
         const resultDiv = document.getElementById('resultDiv');
         const textResult = document.getElementById('textResult');
         const historyList = document.getElementById('historyList');
-        const clearHistoryBtn = document.getElementById('clearHistory');
         const gpsStatusEl = document.getElementById('gpsStatus');
         const camStatusEl = document.getElementById('camStatus');
+        const exportBtn = document.getElementById('exportBtn');
+        const importBtn = document.getElementById('importBtn');
+        const importFile = document.getElementById('importFile');
 
-        let isArmed = false, isDetecting = false, isAiming = false, isReviewing = false;
-        let openCvReady = false, tesseractReady = false;
+        let isArmed = false, isDetecting = false, isReviewing = false, isAutoCapture = false;
+        let tesseractReady = false;
         let stream = null, videoTrack = null, tesseractWorker = null;
         let srcMat, grayMat, blurMat, edgesMat;
-        let lastDetectedPoints = null;
-        let ocrStartTime = 0;
-        
-        let gpsWatcher = null;
-        let lastKnownCoords = { lat: null, lon: null };
+        let lastDetectedPoints = null, ocrStartTime = 0, lastKnownCoords = { lat: null, lon: null };
+        let captureCooldowns = new Map();
 
         async function initTesseract() {
             tesseractWorker = await Tesseract.createWorker('eng');
-            await tesseractWorker.setParameters({
-                tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ',
-                tessedit_pageseg_mode: '7',
-            });
-            tesseractReady = true;
-            document.getElementById('ocrStatus').innerText = "OCR: OK";
-            checkReadyState();
+            await tesseractWorker.setParameters({ tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ', tessedit_pageseg_mode: '7' });
+            tesseractReady = true; document.getElementById('ocrStatus').innerText = "OCR: OK"; checkReadyState();
         }
         initTesseract();
 
-        function onOpenCvReady() {
-            openCvReady = true;
-            document.getElementById('cvStatus').innerText = "CV: OK";
-            checkReadyState();
-        }
-
         function checkReadyState() {
-            if (openCvReady && tesseractReady && patternsLoaded) {
+            if (window.openCvReady && tesseractReady && patternsLoaded) {
                 statusEl.innerText = "Scanner Ready.";
-                armBtn.disabled = false; armBtn.className = 'armed';
-                armBtn.innerText = "Turn On";
+                armBtn.disabled = false; armBtn.className = 'armed'; armBtn.innerText = "Turn On";
                 grayMat = new cv.Mat(); blurMat = new cv.Mat(); edgesMat = new cv.Mat();
                 renderHistory();
             }
@@ -318,97 +293,67 @@
 
         async function toggleHardware(arm) {
             if (arm) {
-                try {
-                    stream = await navigator.mediaDevices.getUserMedia({ 
-                        video: { facingMode: { exact: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } } 
-                    });
-                } catch (e) {
-                    stream = await navigator.mediaDevices.getUserMedia({ video: true });
-                }
-                video.srcObject = stream;
-                videoTrack = stream.getVideoTracks()[0];
-                await new Promise(resolve => video.onloadedmetadata = resolve);
-                
+                try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } } }); }
+                catch (e) { stream = await navigator.mediaDevices.getUserMedia({ video: true }); }
+                video.srcObject = stream; videoTrack = stream.getVideoTracks()[0];
+                await new Promise(r => video.onloadedmetadata = r);
                 overlayCanvas.width = video.videoWidth; overlayCanvas.height = video.videoHeight;
                 frozenCanvas.width = video.videoWidth; frozenCanvas.height = video.videoHeight;
                 processCanvas.width = video.videoWidth; processCanvas.height = video.videoHeight;
-                
-                gpsStatusEl.innerText = "GPS: Waiting...";
-                gpsStatusEl.classList.remove('ready');
-                gpsWatcher = navigator.geolocation.watchPosition((pos) => {
+                gpsStatusEl.innerText = "GPS: Waiting..."; gpsStatusEl.className = 'waiting';
+                navigator.geolocation.watchPosition(pos => {
                     lastKnownCoords = { lat: pos.coords.latitude, lon: pos.coords.longitude };
-                    gpsStatusEl.innerText = "GPS: OK";
-                    gpsStatusEl.classList.add('ready');
-                }, (err) => {
-                    gpsStatusEl.innerText = "GPS: Offline";
-                    gpsStatusEl.classList.remove('ready');
-                }, { enableHighAccuracy: true, maximumAge: 5000 });
-
-                isArmed = true;
-                armBtn.innerText = "Turn Off"; armBtn.className = "disarmed";
-                scanGroup.classList.remove('hidden');
-                camStatusEl.innerText = "Camera: ON";
-                camStatusEl.classList.add('ready');
+                    gpsStatusEl.innerText = "GPS: OK"; gpsStatusEl.className = 'ready';
+                }, () => { gpsStatusEl.innerText = "GPS: Offline"; gpsStatusEl.className = 'error'; }, { enableHighAccuracy: true });
+                isArmed = true; armBtn.innerText = "Turn Off"; armBtn.className = "disarmed";
+                scanGroup.classList.remove('hidden'); camStatusEl.innerText = "Camera: ON"; camStatusEl.classList.add('ready');
                 statusEl.innerText = "Scanner Active.";
             } else {
-                if (videoTrack) videoTrack.stop();
-                if (gpsWatcher) navigator.geolocation.clearWatch(gpsWatcher);
-                video.srcObject = null;
-                isArmed = false; isDetecting = false; isAiming = false; isReviewing = false;
-                lastKnownCoords = { lat: null, lon: null };
-                armBtn.innerText = "Turn On"; armBtn.className = "armed";
-                scanGroup.classList.add('hidden');
-                videoWrapper.style.display = 'none';
-                camStatusEl.innerText = "Camera: Off";
-                camStatusEl.classList.remove('ready');
-                gpsStatusEl.innerText = "GPS: Off";
-                gpsStatusEl.classList.remove('ready');
-                statusEl.innerText = "Hardware Offline.";
-                overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+                if (videoTrack) videoTrack.stop(); video.srcObject = null;
+                isArmed = false; isDetecting = false; isReviewing = false; toggleAutoCapture(false);
+                armBtn.innerText = "Turn On"; armBtn.className = "armed"; scanGroup.classList.add('hidden');
+                videoWrapper.style.display = 'none'; camStatusEl.innerText = "Camera: Off"; camStatusEl.classList.remove('ready');
+                gpsStatusEl.innerText = "GPS: Off"; gpsStatusEl.className = ''; statusEl.innerText = "Hardware Offline.";
                 captureBtn.className = 'ready'; captureBtn.innerText = 'Start';
             }
         }
 
         armBtn.addEventListener('click', () => toggleHardware(!isArmed));
 
+        function toggleAutoCapture(active) {
+            isAutoCapture = active;
+            if (isAutoCapture) {
+                autoCaptureBtn.innerText = "Auto-Capture ON"; autoCaptureBtn.classList.add('auto-capture-active');
+                videoWrapper.classList.add('stealth-mode');
+                statusEl.innerHTML = '<span class="processing" style="color: #5856d6">Auto-Capture Running</span>';
+                captureBtn.innerText = "Stop Auto";
+                if (!isDetecting) startScanning();
+            } else {
+                autoCaptureBtn.innerText = "Auto-Capture Off"; autoCaptureBtn.classList.remove('auto-capture-active');
+                videoWrapper.classList.remove('stealth-mode');
+                statusEl.innerText = "Scanner Ready."; captureBtn.innerText = "Start";
+            }
+        }
+
+        autoCaptureBtn.addEventListener('click', () => isArmed && toggleAutoCapture(!isAutoCapture));
+
         captureBtn.addEventListener('click', () => {
             if (!isArmed) return;
-            if (isReviewing || !resultDiv.classList.contains('hidden')) {
-                isReviewing = false;
-                resultDiv.classList.add('hidden');
-                if (!videoTrack || videoTrack.readyState === 'ended') {
-                    toggleHardware(true).then(() => startScanning());
-                } else {
-                    startScanning();
-                }
-                return;
-            }
+            if (isAutoCapture) { toggleAutoCapture(false); return; }
+            if (isReviewing) { isReviewing = false; resultDiv.classList.add('hidden'); startScanning(); return; }
             if (isDetecting) {
                 if (lastDetectedPoints) {
-                    freezePreview();
-                    isDetecting = false; isReviewing = true;
-                    statusEl.innerText = "Capture Successful.";
-                    drawOverlay(lastDetectedPoints, "#00ff00");
-                    warpPlate(lastDetectedPoints);
-                    videoWrapper.style.display = 'none';
-                } else {
-                    isDetecting = false;
-                    videoWrapper.style.display = 'none';
-                    overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-                }
+                    freezePreview(); isDetecting = false; isReviewing = true;
+                    warpPlate(lastDetectedPoints); videoWrapper.style.display = 'none';
+                } else { isDetecting = false; videoWrapper.style.display = 'none'; }
                 captureBtn.className = 'ready'; captureBtn.innerText = 'Start';
-            } else {
-                startScanning();
-            }
+            } else startScanning();
         });
 
         function startScanning() {
-            isDetecting = true; lastDetectedPoints = null;
-            videoWrapper.style.display = 'block';
-            frozenCanvas.classList.add('hidden');
-            overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-            captureBtn.className = 'scanning'; captureBtn.innerText = "Scanning...";
-            statusEl.innerText = "Searching...";
+            isDetecting = true; lastDetectedPoints = null; videoWrapper.style.display = 'block';
+            frozenCanvas.classList.add('hidden'); captureBtn.className = 'scanning';
+            captureBtn.innerText = isAutoCapture ? "Stop Auto" : "Scanning...";
             requestAnimationFrame(processVideo);
         }
 
@@ -416,70 +361,61 @@
             const ctx = frozenCanvas.getContext('2d');
             ctx.drawImage(video, 0, 0, frozenCanvas.width, frozenCanvas.height);
             frozenCanvas.classList.remove('hidden');
-            if (videoTrack) videoTrack.stop();
         }
-
-        retryBtn.addEventListener('click', () => {
-            isReviewing = false; resultDiv.classList.add('hidden');
-            videoWrapper.style.display = 'block';
-            toggleHardware(true).then(() => startScanning());
-        });
-
-        approveBtn.addEventListener('click', () => {
-            document.getElementById('ocrActions').classList.add('hidden');
-            statusEl.innerHTML = '<span class="processing">Running Tesseract Engine...</span>';
-            ocrStartTime = performance.now();
-            runOCR();
-        });
 
         function processVideo() {
             if (!isDetecting || isReviewing || !isArmed) return;
-            const points = extractPlateEdges(overlayCtx); 
-            if (points) {
-                lastDetectedPoints = points;
-                captureBtn.className = 'scanning aiming'; 
-                captureBtn.innerText = "Capture";
-                drawOverlay(points, "#32d74b");
-            } else {
-                if (lastDetectedPoints) drawOverlay(lastDetectedPoints, "rgba(50, 215, 75, 0.3)");
+            const pts = extractPlateEdges(overlayCtx);
+            if (pts) {
+                lastDetectedPoints = pts;
+                if (!isAutoCapture) { captureBtn.className = 'scanning aiming'; captureBtn.innerText = "Capture"; }
+                drawOverlay(pts, "#32d74b");
+                if (isAutoCapture) handleAuto(pts);
             }
             requestAnimationFrame(processVideo);
         }
 
-        function extractPlateEdges(debugCtx) {
+        async function handleAuto(pts) {
+            if (window._ocrBusy) return; window._ocrBusy = true;
+            warpPlate(pts, true);
+            const { data: { text } } = await tesseractWorker.recognize(document.getElementById('warpedCanvas'));
+            const clean = text.replace(/[^A-Z0-9]/gi, '').toUpperCase();
+            if (clean.length > 4) {
+                if (captureCooldowns.has(clean) && (Date.now() - captureCooldowns.get(clean) < 10000)) { window._ocrBusy = false; return; }
+                captureCooldowns.set(clean, Date.now());
+                const match = matchPlatePattern(clean);
+                const img = document.getElementById('warpedCanvas').toDataURL('image/jpeg', 0.4);
+                const data = match ? { id: Date.now(), ...match, timestamp: new Date().toLocaleString(), lat: lastKnownCoords.lat, lon: lastKnownCoords.lon, isFailed: false, imageData: img }
+                                   : { id: Date.now(), plate: clean, isFailed: true, imageData: img, timestamp: new Date().toLocaleString(), lat: lastKnownCoords.lat, lon: lastKnownCoords.lon, country: "Unknown" };
+                saveToHistory(data, true);
+            }
+            window._ocrBusy = false;
+        }
+
+        function extractPlateEdges(ctx) {
             const vw = video.videoWidth; const vh = video.videoHeight;
             if (vw === 0) return null;
             const scale = Math.min(1.0, 640 / vw);
             const sw = Math.floor(vw * scale); const sh = Math.floor(vh * scale);
             processCanvas.width = sw; processCanvas.height = sh;
-            const processCtx = processCanvas.getContext('2d');
-            processCtx.drawImage(video, 0, 0, sw, sh);
-            if (!srcMat || srcMat.cols !== sw || srcMat.rows !== sh) {
-                if (srcMat) srcMat.delete();
-                srcMat = new cv.Mat(sh, sw, cv.CV_8UC4);
-            }
-            srcMat.data.set(processCtx.getImageData(0, 0, sw, sh).data);
+            processCanvas.getContext('2d').drawImage(video, 0, 0, sw, sh);
+            if (!srcMat || srcMat.cols !== sw) { if (srcMat) srcMat.delete(); srcMat = new cv.Mat(sh, sw, cv.CV_8UC4); }
+            srcMat.data.set(processCanvas.getContext('2d').getImageData(0, 0, sw, sh).data);
             cv.cvtColor(srcMat, grayMat, cv.COLOR_RGBA2GRAY);
-            cv.GaussianBlur(grayMat, blurMat, new cv.Size(5, 5), 0, 0, cv.BORDER_DEFAULT);
+            cv.GaussianBlur(grayMat, blurMat, new cv.Size(5, 5), 0);
             cv.Canny(blurMat, edgesMat, 50, 150);
             let contours = new cv.MatVector(); let hierarchy = new cv.Mat();
             cv.findContours(edgesMat, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
-            let possiblePlates = [];
-            if (debugCtx) debugCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+            let possible = [];
             for (let i = 0; i < contours.size(); ++i) {
                 let cnt = contours.get(i);
-                let area = cv.contourArea(cnt);
-                if (area > (1500 * scale * scale)) {
-                    let peri = cv.arcLength(cnt, true);
-                    let approx = new cv.Mat();
-                    cv.approxPolyDP(cnt, approx, 0.02 * peri, true);
+                if (cv.contourArea(cnt) > (1500 * scale * scale)) {
+                    let approx = new cv.Mat(); cv.approxPolyDP(cnt, approx, 0.02 * cv.arcLength(cnt, true), true);
                     if (approx.rows === 4) {
-                        let rect = cv.boundingRect(approx);
-                        let aspectRatio = rect.width / rect.height;
-                        if (aspectRatio >= 2.2 && aspectRatio <= 6.0) {
-                            let pts = [];
-                            for (let j = 0; j < 4; j++) pts.push({ x: approx.data32S[j * 2] / scale, y: approx.data32S[j * 2 + 1] / scale });
-                            possiblePlates.push({ area: area, points: orderPoints(pts) });
+                        let r = cv.boundingRect(approx); let aspect = r.width / r.height;
+                        if (aspect >= 2.2 && aspect <= 6.0) {
+                            let pts = []; for (let j = 0; j < 4; j++) pts.push({ x: approx.data32S[j * 2] / scale, y: approx.data32S[j * 2 + 1] / scale });
+                            possible.push({ area: cv.contourArea(cnt), points: orderPoints(pts) });
                         }
                     }
                     approx.delete();
@@ -487,165 +423,68 @@
                 cnt.delete();
             }
             contours.delete(); hierarchy.delete();
-            if (possiblePlates.length > 0) {
-                possiblePlates.sort((a, b) => b.area - a.area);
-                return possiblePlates[0].points;
-            }
+            if (possible.length > 0) { possible.sort((a, b) => b.area - a.area); return possible[0].points; }
             return null;
         }
 
-        function warpPlate(points) {
-            const width = 1000; const height = 240; 
-            const vw = video.videoWidth; const vh = video.videoHeight;
-            const tempCanvas = document.createElement('canvas');
-            tempCanvas.width = vw; tempCanvas.height = vh;
-            tempCanvas.getContext('2d').drawImage(frozenCanvas, 0, 0);
-            let fullSrc = cv.imread(tempCanvas);
-            const center = points.reduce((acc, p) => ({x: acc.x + p.x/4, y: acc.y + p.y/4}), {x:0, y:0});
-            const expandedPoints = points.map(p => ({
-                x: Math.max(0, Math.min(vw, center.x + (p.x - center.x) * 1.15)),
-                y: Math.max(0, Math.min(vh, center.y + (p.y - center.y) * 1.15))
-            }));
-            let srcCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [expandedPoints[0].x, expandedPoints[0].y, expandedPoints[1].x, expandedPoints[1].y, expandedPoints[2].x, expandedPoints[2].y, expandedPoints[3].x, expandedPoints[3].y]);
-            let dstCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, width, 0, width, height, 0, height]);
-            let M = cv.getPerspectiveTransform(srcCoords, dstCoords);
-            let warpedMat = new cv.Mat();
-            cv.warpPerspective(fullSrc, warpedMat, M, new cv.Size(width, height), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar());
-            cv.cvtColor(warpedMat, warpedMat, cv.COLOR_RGBA2GRAY);
-            warpedCanvas.width = width; warpedCanvas.height = height;
-            
-            // 1. Crop EU strip (left 5%)
-            let roiRect = new cv.Rect(width * 0.05, 0, width * 0.95, height);
-            let roi = warpedMat.roi(roiRect);
-            let cropped = new cv.Mat();
-            roi.copyTo(cropped);
-            roi.delete();
-
-            // 2. Bilateral filtering
-            let filtered = new cv.Mat();
-            cv.bilateralFilter(cropped, filtered, 9, 75, 75);
-            
-            // 3. Adaptive thresholding
-            cv.adaptiveThreshold(filtered, filtered, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 31, 5);
-            
-            // 4. Median blur
-            cv.medianBlur(filtered, filtered, 3);
-            
-            // 5. Slight erosion
-            let kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(2, 2));
-            cv.erode(filtered, filtered, kernel);
-            kernel.delete();
-
-            cv.imshow('warpedCanvas', filtered);
-            resultDiv.classList.remove('hidden');
-            textResult.innerHTML = "Confirming plate crop...";
-            document.getElementById('ocrActions').classList.remove('hidden');
-            
-            fullSrc.delete(); srcCoords.delete(); dstCoords.delete(); M.delete(); warpedMat.delete(); cropped.delete(); filtered.delete();
+        function warpPlate(pts, silent = false) {
+            const w = 1000; const h = 240; const vw = video.videoWidth; const vh = video.videoHeight;
+            const temp = document.createElement('canvas'); temp.width = vw; temp.height = vh;
+            temp.getContext('2d').drawImage((!frozenCanvas.classList.contains('hidden') ? frozenCanvas : video), 0, 0);
+            let full = cv.imread(temp);
+            const center = pts.reduce((acc, p) => ({x: acc.x + p.x/4, y: acc.y + p.y/4}), {x:0, y:0});
+            const exp = pts.map(p => ({ x: Math.max(0, Math.min(vw, center.x + (p.x - center.x) * 1.15)), y: Math.max(0, Math.min(vh, center.y + (p.y - center.y) * 1.15)) }));
+            let src = cv.matFromArray(4, 1, cv.CV_32FC2, [exp[0].x, exp[0].y, exp[1].x, exp[1].y, exp[2].x, exp[2].y, exp[3].x, exp[3].y]);
+            let dst = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]);
+            let M = cv.getPerspectiveTransform(src, dst); let warped = new cv.Mat();
+            cv.warpPerspective(full, warped, M, new cv.Size(w, h));
+            cv.cvtColor(warped, warped, cv.COLOR_RGBA2GRAY);
+            const canvasEl = document.getElementById('warpedCanvas');
+            canvasEl.width = w; canvasEl.height = h;
+            let roiRect = new cv.Rect(w * 0.05, 0, w * 0.95, h); let cropped = warped.roi(roiRect);
+            let filt = new cv.Mat(); cv.bilateralFilter(cropped, filt, 9, 75, 75);
+            cv.adaptiveThreshold(filt, filt, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 31, 5);
+            cv.medianBlur(filt, filt, 3);
+            let k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(2, 2)); cv.erode(filt, filt, k); k.delete();
+            cv.imshow('warpedCanvas', filt);
+            if (!silent) { resultDiv.classList.remove('hidden'); document.getElementById('ocrActions').classList.remove('hidden'); }
+            full.delete(); src.delete(); dst.delete(); M.delete(); warped.delete(); cropped.delete(); filt.delete();
         }
 
         async function runOCR() {
-            const { data: { text } } = await tesseractWorker.recognize(warpedCanvas);
-            const duration = ((performance.now() - ocrStartTime) / 1000).toFixed(2);
-            processPlate(text, lastKnownCoords.lat, lastKnownCoords.lon, duration);
+            ocrStartTime = performance.now();
+            const { data: { text } } = await tesseractWorker.recognize(document.getElementById('warpedCanvas'));
+            const clean = text.replace(/[^A-Z0-9]/gi, '').toUpperCase();
+            const match = matchPlatePattern(clean);
+            isReviewing = false; const img = document.getElementById('warpedCanvas').toDataURL('image/jpeg', 0.4);
+            const data = match ? { id: Date.now(), ...match, timestamp: new Date().toLocaleString(), lat: lastKnownCoords.lat, lon: lastKnownCoords.lon, isFailed: false, imageData: img }
+                               : { id: Date.now(), plate: clean, isFailed: true, imageData: img, timestamp: new Date().toLocaleString(), lat: lastKnownCoords.lat, lon: lastKnownCoords.lon, country: "Unknown" };
+            saveToHistory(data); statusEl.innerText = "Captured."; captureBtn.className = 'ready'; captureBtn.innerText = 'Start';
         }
 
-        function processPlate(rawText, lat, lon, duration) {
-            const cleanText = rawText.replace(/[^A-Z0-9]/gi, '').toUpperCase();
-            const patternMatch = matchPlatePattern(cleanText);
-            isReviewing = false;
-            
-            const isUnknown = !patternMatch || (patternMatch.region && patternMatch.region.includes("Unknown"));
-            const imageData = isUnknown ? warpedCanvas.toDataURL('image/jpeg', 0.4) : null;
-            
-            if (!patternMatch) {
-                statusEl.innerHTML = `<span class="result-error">Format Error (${duration}s)</span>`;
-                const failedEntry = { id: Date.now(), plate: cleanText || "???", isFailed: true, imageData: imageData, timestamp: new Date().toLocaleString(), lat: lat ? lat.toFixed(5) : null, lon: lon ? lon.toFixed(5) : null, country: "Unknown" };
-                saveToHistory(failedEntry);
-                
-                textResult.innerHTML = `
-                    <span class="result-error">Raw OCR: ${cleanText || "None"}</span><br>Invalid plate format.
-                    <div class="correction-ui">
-                        <strong>Manual Correction:</strong>
-                        <input type="text" id="manualInput" class="correction-input" value="${cleanText}" maxlength="10" placeholder="e.g. B AB 123">
-                        <button id="saveCorrectionBtn" class="ready btn-save">Save Correction</button>
-                    </div>
-                `;
-                document.getElementById('ocrActions').classList.add('hidden');
-                document.getElementById('saveCorrectionBtn').addEventListener('click', () => {
-                    applyCorrection(failedEntry.id, document.getElementById('manualInput').value);
-                });
-                return;
-            }
+        approveBtn.addEventListener('click', () => { document.getElementById('ocrActions').classList.add('hidden'); runOCR(); });
+        retryBtn.addEventListener('click', () => { resultDiv.classList.add('hidden'); isReviewing = false; startScanning(); });
 
-            const plateData = { id: Date.now(), ...patternMatch, timestamp: new Date().toLocaleString(), lat: lat ? lat.toFixed(5) : null, lon: lon ? lon.toFixed(5) : null, isFailed: false, imageData: imageData };
-            saveToHistory(plateData);
-            statusEl.innerHTML = `<span class="result-success">Success! (${duration}s)</span>`;
-            textResult.innerHTML = `
-                <div class="result-success" style="font-size: 22px; font-weight: bold; font-family: monospace;">${plateData.plate}</div>
-                <strong>${plateData.country}: ${plateData.region}</strong><br>${plateData.year}
-            `;
-            captureBtn.className = 'ready'; captureBtn.innerText = 'Start';
+        function saveToHistory(d, h = false) {
+            let hist = JSON.parse(localStorage.getItem('alpr_history') || '[]');
+            hist.unshift(d); if (hist.length > 100) hist.pop();
+            localStorage.setItem('alpr_history', JSON.stringify(hist)); renderHistory(h);
         }
 
-        function applyCorrection(id, text) {
-            const cleanText = text.replace(/[^A-Z0-9]/gi, '').toUpperCase();
-            const patternMatch = matchPlatePattern(cleanText);
-            
-            let history = JSON.parse(localStorage.getItem('alpr_history') || '[]');
-            const index = history.findIndex(item => item.id === id);
-            if (index === -1) return;
-
-            if (patternMatch) {
-                const isUnknown = patternMatch.region && patternMatch.region.includes("Unknown");
-                Object.assign(history[index], { ...patternMatch, isFailed: false, imageData: isUnknown ? history[index].imageData : null });
-                localStorage.setItem('alpr_history', JSON.stringify(history));
-                renderHistory();
-                statusEl.innerHTML = `<span class="result-success">Corrected Successfully</span>`;
-                textResult.innerHTML = `
-                    <div class="result-success" style="font-size: 22px; font-weight: bold; font-family: monospace;">${patternMatch.plate}</div>
-                    <strong>${patternMatch.country}: ${patternMatch.region}</strong><br>${patternMatch.year}
-                `;
-                captureBtn.className = 'ready'; captureBtn.innerText = 'Start';
-            } else {
-                history[index].plate = cleanText;
-                localStorage.setItem('alpr_history', JSON.stringify(history));
-                renderHistory();
-                statusEl.innerHTML = `<span class="result-failed">Updated (Pattern Still Unknown)</span>`;
-                textResult.innerHTML = `<div class="result-failed" style="font-size: 22px; font-weight: bold; font-family: monospace;">${cleanText}</div>Pattern mismatch, but saved.`;
-                captureBtn.className = 'ready'; captureBtn.innerText = 'Start';
-            }
-        }
-
-        function saveToHistory(data) {
-            let history = JSON.parse(localStorage.getItem('alpr_history') || '[]');
-            history.unshift(data);
-            if (history.length > 100) history.pop();
-            localStorage.setItem('alpr_history', JSON.stringify(history));
-            renderHistory();
-        }
-
-        function renderHistory() {
-            const rawHistory = localStorage.getItem('alpr_history') || '[]';
-            const history = JSON.parse(rawHistory);
-            const bytes = rawHistory.length;
-            const sizeStr = bytes > 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : `${(bytes / 1024).toFixed(1)} KB`;
-            document.getElementById('historyTitle').innerText = `History (${sizeStr})`;
-
-            historyList.innerHTML = history.map(item => `
-                <li class="history-item ${item.isFailed ? 'failed' : ''}" onclick="toggleDelete(this)">
-                    <div class="history-top">
-                        <div class="flex-row">
-                            ${item.imageData ? `<img src="${item.imageData}" class="plate-thumb">` : ""}
-                            <span class="plate-number">${item.plate}</span>
-                        </div>
-                        <span class="plate-region">${item.country ? (item.country + ': ') : ''}${item.region || "Unknown"}</span>
-                    </div>
+        function renderHistory(hFirst = false) {
+            const raw = localStorage.getItem('alpr_history') || '[]';
+            const hist = JSON.parse(raw);
+            const bytes = raw.length;
+            document.getElementById('historyTitle').innerText = `History (${bytes > 1024*1024 ? (bytes/1024/1024).toFixed(2)+' MB' : (bytes/1024).toFixed(1)+' KB'})`;
+            historyList.innerHTML = hist.map((item, i) => `
+                <li class="history-item ${item.isFailed ? 'failed' : ''} ${(hFirst && i === 0) ? 'new-entry-highlight' : ''}" onclick="toggleDelete(this)">
+                    <div class="history-top"><div class="flex-row">
+                        ${item.imageData ? `<img src="${item.imageData}" class="plate-thumb">` : ""}
+                        <span class="plate-number">${item.plate}</span>
+                    </div><span class="plate-region">${item.country ? (item.country + ': ') : ''}${item.region || "Unknown"}</span></div>
                     <div class="history-bottom">
-                        <div class="plate-info">
-                            <span class="plate-meta">${item.timestamp}</span>
-                            ${item.lat ? `<span class="plate-meta" style="color:#555"> GPS: ${item.lat}, ${item.lon}</span>` : ""}
-                        </div>
+                        <div class="plate-info"><span class="plate-meta">${item.timestamp}</span>
+                        ${item.lat ? `<span class="plate-meta" style="color:#555"> GPS: ${item.lat}, ${item.lon}</span>` : ""}</div>
                         <span class="plate-meta">${item.year || ""}</span>
                     </div>
                     ${item.imageData ? `<div class="drop-img-overlay" onclick="deletePreview(event, ${item.id})">DROP IMG</div>` : ""}
@@ -656,47 +495,23 @@
         }
 
         window.toggleDelete = (el) => el.classList.toggle('show-delete');
-        window.deletePreview = (e, id) => {
-            e.stopPropagation();
-            let history = JSON.parse(localStorage.getItem('alpr_history') || '[]');
-            const index = history.findIndex(item => item.id === id);
-            if (index !== -1) {
-                history[index].imageData = null;
-                localStorage.setItem('alpr_history', JSON.stringify(history));
-                renderHistory();
-            }
-        };
-        window.triggerCorrection = (e, id) => {
-            e.stopPropagation();
-            let history = JSON.parse(localStorage.getItem('alpr_history') || '[]');
-            const item = history.find(i => i.id === id);
-            if (!item) return;
-            const userInput = prompt("Correct Plate Number:", item.plate);
-            if (userInput !== null) applyCorrection(id, userInput);
-        };
-        window.deleteItem = (e, id) => {
-            e.stopPropagation();
-            let history = JSON.parse(localStorage.getItem('alpr_history') || '[]');
-            history = history.filter(item => item.id !== id);
-            localStorage.setItem('alpr_history', JSON.stringify(history));
-            renderHistory();
-        };
-        clearHistoryBtn.addEventListener('click', () => {
-            if (confirm("Clear all?")) { localStorage.setItem('alpr_history', '[]'); renderHistory(); }
+        window.deletePreview = (e, id) => { e.stopPropagation(); let hist = JSON.parse(localStorage.getItem('alpr_history')); const idx = hist.findIndex(i => i.id === id); if (idx !== -1) { hist[idx].imageData = null; localStorage.setItem('alpr_history', JSON.stringify(hist)); renderHistory(); } };
+        window.triggerCorrection = (e, id) => { e.stopPropagation(); let hist = JSON.parse(localStorage.getItem('alpr_history')); const i = hist.find(x => x.id === id); const input = prompt("Correct Plate:", i.plate); if (input !== null) applyCorrection(id, input); };
+        window.deleteItem = (e, id) => { e.stopPropagation(); let hist = JSON.parse(localStorage.getItem('alpr_history')); hist = hist.filter(x => x.id !== id); localStorage.setItem('alpr_history', JSON.stringify(hist)); renderHistory(); };
+        document.getElementById('clearHistory').addEventListener('click', () => confirm("Clear all?") && (localStorage.setItem('alpr_history', '[]') || renderHistory()));
+        document.getElementById('exportBtn').addEventListener('click', () => { const blob = new Blob([localStorage.getItem('alpr_history')], { type: 'application/json' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = "plates.json"; a.click(); });
+        document.getElementById('importBtn').addEventListener('click', () => document.getElementById('importFile').click());
+        document.getElementById('importFile').addEventListener('change', (e) => {
+            const f = e.target.files[0]; if (!f) return;
+            const r = new FileReader(); r.onload = (ev) => {
+                const imp = JSON.parse(ev.target.result); let hist = JSON.parse(localStorage.getItem('alpr_history') || '[]');
+                const exIds = new Set(hist.map(x => x.id)); const n = imp.filter(x => !exIds.has(x.id));
+                if (confirm(`Merge ${n.length} new items?`)) { hist = [...n, ...hist].sort((a,b) => b.id-a.id); localStorage.setItem('alpr_history', JSON.stringify(hist)); renderHistory(); }
+            }; r.readAsText(f);
         });
-        function orderPoints(pts) {
-            pts.sort((a, b) => a.x - b.x);
-            let left = pts.slice(0, 2).sort((a, b) => a.y - b.y);
-            let right = pts.slice(2, 4).sort((a, b) => a.y - b.y);
-            return [left[0], right[0], right[1], left[1]]; 
-        }
-        function drawOverlay(points, color) {
-            overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-            overlayCtx.strokeStyle = color; overlayCtx.lineWidth = 6;
-            overlayCtx.beginPath(); overlayCtx.moveTo(points[0].x, points[0].y);
-            for (let i = 1; i < 4; i++) overlayCtx.lineTo(points[i].x, points[i].y);
-            overlayCtx.closePath(); overlayCtx.stroke();
-        }
+
+        function orderPoints(pts) { pts.sort((a, b) => a.x - b.x); let l = pts.slice(0, 2).sort((a, b) => a.y - b.y); let r = pts.slice(2, 4).sort((a, b) => a.y - b.y); return [l[0], r[0], r[1], l[1]]; }
+        function drawOverlay(pts, col) { overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height); overlayCtx.strokeStyle = col; overlayCtx.lineWidth = 6; overlayCtx.beginPath(); overlayCtx.moveTo(pts[0].x, pts[0].y); for (let i = 1; i < 4; i++) overlayCtx.lineTo(pts[i].x, pts[i].y); overlayCtx.closePath(); overlayCtx.stroke(); }
     </script>
 </body>
 </html>
