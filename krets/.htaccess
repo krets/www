@@ -1,3 +1,8 @@
 RewriteEngine on
 RewriteRule ^timer$ timer.php [NC]
 RewriteRule ^timer/(.*)$ timer.php?s=$1 [NC]
+
+RewriteRule ^resume\.pdf$ resume/index.php [NC,L]
+RewriteRule ^resume/?$ resume/index.php [NC,L]
+RewriteRule ^resume/resume\.pdf$ resume/index.php [NC,L]
+
