@@ -1,8 +1,14 @@
 RewriteEngine on
+
+# Force HTTPS
+RewriteCond %{HTTPS} off
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
 RewriteRule ^timer$ timer.php [NC]
 RewriteRule ^timer/(.*)$ timer.php?s=$1 [NC]
 
 RewriteRule ^resume\.pdf$ resume/index.php [NC,L]
 RewriteRule ^resume/?$ resume/index.php [NC,L]
 RewriteRule ^resume/resume\.pdf$ resume/index.php [NC,L]
+
 
