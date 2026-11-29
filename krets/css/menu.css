@@ -1,57 +1,139 @@
-nav {
-  opacity: 0;
-  visibility: hidden;
-  position: fixed; /* Keep it at the top */
+/* Site navigation: hidden overlay bar, revealed by the toggle button,
+   keyboard focus, or (on hover-capable devices) hovering the top edge. */
+
+#site-nav {
+  position: fixed;
   top: 0;
   left: 0;
-  width: 100%;
-  background-color: rgba(51, 51, 51, 0.8); /* Slightly transparent background */
-  font-family:
-    "Helvetica Neue", Helvetica, Arial, sans-serif; /* Modern sans-serif font */
-  z-index: 1000; /* Ensure it's on top */
+  right: 0;
+  z-index: 1000;
+  padding-right: 56px; /* room for the toggle button */
+  background-color: rgba(51, 51, 51, 0.9);
+  font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-100%);
   transition:
     opacity 120ms ease-in-out,
-    visibility 120ms ease-in-out; /* Smooth fade-in transition */
+    transform 120ms ease-in-out,
+    visibility 120ms ease-in-out;
 }
 
-nav ul {
-  list-style-type: none;
+#site-nav ul {
+  display: flex;
+  flex-wrap: wrap;
+  list-style: none;
   margin: 0;
   padding: 0;
-  overflow: hidden;
 }
 
-nav ul li {
-  float: left;
-}
-
-nav ul li a {
+#site-nav a {
   display: block;
-  color: white;
-  text-align: center;
+  color: #fff;
   padding: 14px 16px;
   text-decoration: none;
 }
 
-nav ul li a:hover {
-  background-color: rgba(17, 17, 17, 0.8); /* Slightly darker on hover */
+#site-nav a:hover,
+#site-nav a:focus-visible {
+  background-color: rgba(17, 17, 17, 0.8);
 }
 
-/* Create the hover area at the top of the page */
-#menu-trigger {
+#site-nav a:focus-visible,
+#site-nav-toggle:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -2px;
+}
+
+/* Open states */
+.site-nav-open #site-nav,
+#site-nav:focus-within,
+.no-js #site-nav {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+}
+
+/* Hover strip along the top edge (mouse users only) */
+#site-nav-trigger {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  #site-nav-trigger {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 50px;
+    z-index: 999;
+  }
+
+  #site-nav-trigger:hover ~ #site-nav,
+  #site-nav:hover {
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+    transition-delay: 150ms;
+  }
+}
+
+/* Always-visible toggle button */
+#site-nav-toggle {
   position: fixed;
-  top: 0;
-  left: 0;
-  width: 100%; /* Full width */
-  height: 50px; /* Same height as the nav's appearance trigger */
-  background-color: transparent;
-  z-index: 999; /* Ensure it's under the nav but above other content */
+  top: 4px;
+  right: 4px;
+  z-index: 1001;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: rgba(51, 51, 51, 0.5);
+  cursor: pointer;
+  opacity: 0.6;
+  transition: opacity 120ms ease-in-out;
 }
 
-/* Show the nav when hovering over the trigger */
-#menu-trigger:hover + nav,
-nav:hover {
-  opacity: 1; /* Fade in */
-  visibility: visible; /* Make it interactable */
-  transition-delay: 150ms; /* Add a slight delay */
+#site-nav-toggle:hover,
+#site-nav-toggle:focus-visible,
+.site-nav-open #site-nav-toggle {
+  opacity: 1;
+}
+
+#site-nav-toggle span,
+#site-nav-toggle span::before,
+#site-nav-toggle span::after {
+  position: absolute;
+  left: 12px;
+  width: 20px;
+  height: 2px;
+  background: #fff;
+  content: "";
+}
+
+#site-nav-toggle span {
+  top: 21px;
+}
+#site-nav-toggle span::before {
+  top: -6px;
+  left: 0;
+}
+#site-nav-toggle span::after {
+  top: 6px;
+  left: 0;
+}
+
+.no-js #site-nav-toggle {
+  display: none;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
 }

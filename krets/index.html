@@ -1,17 +1,19 @@
 
 <!doctype html>
-<html class="no-js" lang="">
+<html class="no-js" lang="en">
 
 <head>
   <meta charset="utf-8">
-  <meta name="description" content="">
+  <meta name="description" content="Jesse Kretschmer's corner of the web: an interactive line field to strum, plus a few toys and utilities.">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="canonical" href="https://krets.com/">
 
   <meta property="og:title" content="krets.com is fun">
-  <meta property="og:type" content="">
-  <meta property="og:url" content="">
-  <meta property="og:image" content="">
-  <link rel="icon" href="favicon.ico" type="image/x-icon" sizes="any">
+  <meta property="og:description" content="An interactive line field to strum, plus a few toys and utilities.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://krets.com/">
+  <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="any">
+  <link rel="stylesheet" href="/css/menu.css?v=2">
 
 
   <meta name="theme-color" content="#000000">
@@ -26,10 +28,26 @@
   body {
       background-color: black;
   }
+  canvas {
+      display: block;
+  }
   </style>
 </head>
 <body>
-<canvas id="canvas"></canvas>
+<!-- Site nav (keep in sync with NAV_HTML in /js/menu.js) -->
+<div id="site-nav-trigger" aria-hidden="true"></div>
+<button id="site-nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav"><span></span><span class="visually-hidden">Menu</span></button>
+<nav id="site-nav" aria-label="Site">
+  <ul>
+    <li><a href="/">krets.com</a></li>
+    <li><a href="/blocks/">Blocks</a></li>
+    <li><a href="/testpattern.html">Test Pattern</a></li>
+    <li><a href="https://moonphases.krets.com/">Moon Phases</a></li>
+    <li><a href="https://weather.krets.com/">Weather</a></li>
+  </ul>
+</nav>
+<h1 class="visually-hidden">krets.com</h1>
+<canvas id="canvas" aria-label="Interactive field of wavy lines. Drag across it to strum the lines." role="img"></canvas>
 <script type="text/javascript">
 
     let canvas = document.getElementById('canvas');
@@ -73,14 +91,20 @@
             }
             lines.push(line);
         }
-        drawStuff();
+        update();
+        render();
     }
 
-    function drawStuff() {
-        context.clearRect(0, 0, canvas.width, canvas.height);
-        let start_y = window.innerHeight*windowPad/2;
-        let step_y = (window.innerHeight*(1-windowPad))/lineCount;
-        let step_x = (window.innerWidth*(1-windowPad))/pointCount;
+    // Physics: advances the simulation by one fixed 20ms step.
+    function update() {
+        // Collect all active interaction points
+        let interactors = [];
+        if (isMouseDown) {
+            interactors.push({ x: mouseX, y: mouseY, px: pmouseX, py: pmouseY });
+        }
+        activeTouches.forEach(t => {
+            interactors.push({ x: t.x, y: t.y, px: t.px, py: t.py });
+        });
 
         for (let i = 0; i < lines.length; i++){
             let line = lines[i];
@@ -101,15 +125,6 @@
                 // 3. Physics (Strumming)
                 let render_y = p.y + p.y_off;
                 
-                // Collect all active interaction points
-                let interactors = [];
-                if (isMouseDown) {
-                    interactors.push({ x: mouseX, y: mouseY, px: pmouseX, py: pmouseY });
-                }
-                activeTouches.forEach(t => {
-                    interactors.push({ x: t.x, y: t.y, px: t.px, py: t.py });
-                });
-
                 interactors.forEach(interactor => {
                     let dx = Math.abs(interactor.x - p.x);
                     let influence_radius = 120;
@@ -136,17 +151,26 @@
                 
                 p.current_render_y = p.y + p.y_off;
             }
+        }
+        pmouseX = mouseX;
+        pmouseY = mouseY;
+    }
 
+    // Rendering: draws the current state.
+    function render() {
+        context.clearRect(0, 0, viewW, viewH);
+        for (let i = 0; i < lines.length; i++){
+            let line = lines[i];
             // Draw the "Curtain" fill to properly layer lines
             context.beginPath();
             // Start from bottom-left
-            context.moveTo(line[0].x, canvas.height);
+            context.moveTo(line[0].x, viewH);
             // Trace the wavy line
             for (let j=0; j < line.length; j++){
                 context.lineTo(line[j].x, line[j].current_render_y);
             }
             // End at bottom-right
-            context.lineTo(line[line.length-1].x, canvas.height);
+            context.lineTo(line[line.length-1].x, viewH);
             context.closePath();
             
             context.fillStyle = "#000000";
@@ -162,15 +186,49 @@
             context.strokeStyle = '#ffffff';
             context.stroke();
         }
-        pmouseX = mouseX;
-        pmouseY = mouseY;
     }
 
+    // Fixed-timestep loop on requestAnimationFrame: physics always runs at
+    // 50 steps/sec regardless of display refresh rate, and the browser pauses
+    // it automatically when the tab is hidden.
+    const STEP_MS = 20;
+    let lastTime = null;
+    let accumulator = 0;
+    function frame(now) {
+        if (lastTime === null) lastTime = now;
+        // Cap the catch-up after a long pause (e.g. returning to the tab).
+        accumulator += Math.min(now - lastTime, 250);
+        lastTime = now;
+        while (accumulator >= STEP_MS) {
+            update();
+            accumulator -= STEP_MS;
+        }
+        render();
+        requestAnimationFrame(frame);
+    }
+
+    let viewW = 0;
+    let viewH = 0;
     function resizeCanvas() {
-        canvas.width = window.innerWidth;
-        canvas.height = window.innerHeight;
-        makeLines();
- 
+        let w = window.innerWidth;
+        let h = window.innerHeight;
+        // Mobile browsers fire resize when the address bar shows/hides
+        // (height-only change). Only regenerate the lines when the layout
+        // really changed; otherwise just resize the backing store.
+        let rebuild = lines.length === 0 || w !== viewW || Math.abs(h - viewH) > 150;
+        viewW = w;
+        viewH = h;
+
+        // Render at device pixel ratio so lines stay crisp on retina screens.
+        let dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+        canvas.style.width = w + 'px';
+        canvas.style.height = h + 'px';
+        context.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        if (rebuild) makeLines();
+        else render();
     }
 
 
@@ -227,10 +285,10 @@
     }, { passive: false });
 
     window.addEventListener('resize', resizeCanvas, false);
-    setInterval(drawStuff, 20);
     resizeCanvas();
+    requestAnimationFrame(frame);
 
 
 </script>
-<script src="/js/menu.js"></script>
+<script src="/js/menu.js?v=2"></script>
 </body>
